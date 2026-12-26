@@ -11,7 +11,10 @@ import { FULL_VIEWPORT, isFullViewport } from './viewport';
 const TOLERANCE = 1e-9;
 
 function dataLength(placement: DataPlacement): number {
-  return placement.kind === 'bands' ? placement.count : placement.positions.length;
+  if (placement.kind === 'points') {
+    return placement.positions.length;
+  }
+  return placement.bandOfIndex?.length ?? placement.count;
 }
 
 function clampIndex(index: number, length: number): number {
@@ -20,14 +23,92 @@ function clampIndex(index: number, length: number): number {
 
 /**
  * Where the chart data is along the categorical axis, as fractions of that axis like a viewport:
- * - `bands`: each data point fills one cell of `1 / count`, as on a band axis, such as with a Bar.
+ * - `bands`: each data point fills one cell of `1 / count`, as on a band axis, such as with a Bar. They are in
+ *   the order of the data, unless `bandOfIndex` says which band each one is in, or `NaN` when it is in none.
+ *   Data points that share a category share its band.
  * - `points`: each data point is at one position, or `NaN` when it has none.
  */
 export type DataPlacement =
-  | { readonly kind: 'bands'; readonly count: number }
+  | { readonly kind: 'bands'; readonly count: number; readonly bandOfIndex?: ReadonlyArray<number> }
   | { readonly kind: 'points'; readonly positions: ReadonlyArray<number> };
 
 export type DataIndexRange = { startIndex: number; endIndex: number };
+
+/**
+ * Where a Brush without an `endIndex` prop ends after the data changed. An end on the last data point follows
+ * the data, so that new points are shown. Any other end was chosen by the user and stays.
+ */
+export function endIndexAfterDataChange(previousEndIndex: number, previousLength: number, length: number): number {
+  return previousEndIndex < previousLength - 1 ? previousEndIndex : length - 1;
+}
+
+/** The part of the axis that a data point takes: its band, or its position as an empty range. `NaN` when it has none. */
+export function dataIndexExtent(placement: DataPlacement, index: number): AxisViewport {
+  if (placement.kind === 'bands') {
+    const { count, bandOfIndex } = placement;
+    const band = bandOfIndex == null ? index : (bandOfIndex[index] ?? NaN);
+    return { start: band / count, end: (band + 1) / count };
+  }
+  const position = placement.positions[index] ?? NaN;
+  return { start: position, end: position };
+}
+
+/**
+ * The next place in `direction` where the `edge` of a viewport is on a data index that is a multiple of
+ * `gap`, or on the last one: on the point, or at that edge of its band. After the last such place, the
+ * end of the axis.
+ */
+export function nextDataEdge(
+  placement: DataPlacement,
+  edge: keyof AxisViewport,
+  from: number,
+  direction: -1 | 1,
+  gap: number,
+): number {
+  const length = dataLength(placement);
+  let nearest = direction > 0 ? 1 : 0;
+  for (let index = 0; index < length; index++) {
+    if (index % gap === 0 || index === length - 1) {
+      const place = dataIndexExtent(placement, index)[edge];
+      // Never true for a data point that is not on the axis, because its place is `NaN`.
+      if (direction * (place - from) > TOLERANCE && direction * (nearest - place) > 0) {
+        nearest = place;
+      }
+    }
+  }
+  return nearest;
+}
+
+/** The width of a viewport that fits one data point: a band, or the distance between the two closest points. */
+export function narrowestDataWidth(placement: DataPlacement): number {
+  if (placement.kind === 'bands') {
+    return 1 / Math.max(placement.count, 1);
+  }
+  const sorted = placement.positions.filter(Number.isFinite).sort((a, b) => a - b);
+  return sorted.reduce((narrowest, position, index) => {
+    const distance = position - (sorted[index - 1] ?? NaN);
+    return distance > TOLERANCE ? Math.min(narrowest, distance) : narrowest;
+  }, 1);
+}
+
+/** Whether a data point is visible. One without a position or a band is not. */
+export function isDataIndexInViewport(placement: DataPlacement, index: number, viewport: AxisViewport): boolean {
+  if (placement.kind === 'bands') {
+    const { count, bandOfIndex } = placement;
+    const band = bandOfIndex == null ? index : (bandOfIndex[index] ?? NaN);
+    return (band + 1) / count > viewport.start + TOLERANCE && band / count < viewport.end - TOLERANCE;
+  }
+  const position = placement.positions[index] ?? NaN;
+  return position >= viewport.start - TOLERANCE && position <= viewport.end + TOLERANCE;
+}
+
+/** The middle of a data point, or `NaN` when it is not on the axis. */
+function middleOfDataIndex(placement: DataPlacement, index: number): number {
+  if (placement.kind === 'bands') {
+    return ((placement.bandOfIndex?.[index] ?? NaN) + 0.5) / placement.count;
+  }
+  return placement.positions[index] ?? NaN;
+}
 
 /**
  * The data points inside the viewport, as the range of indexes that a Brush selects: a band counts
@@ -42,7 +123,7 @@ export function dataIndexesInViewport(placement: DataPlacement, viewport: AxisVi
   if (isFullViewport(viewport)) {
     return { startIndex: 0, endIndex: length - 1 };
   }
-  if (placement.kind === 'bands') {
+  if (placement.kind === 'bands' && placement.bandOfIndex == null) {
     const { count } = placement;
     const startIndex = clampIndex(Math.floor(viewport.start * count + TOLERANCE), count);
     const endIndex = clampIndex(Math.ceil(viewport.end * count - TOLERANCE) - 1, count);
@@ -53,22 +134,20 @@ export function dataIndexesInViewport(placement: DataPlacement, viewport: AxisVi
   let nearestIndex = 0;
   let nearestDistance = Infinity;
   const middle = (viewport.start + viewport.end) / 2;
-  placement.positions.forEach((position, index) => {
-    if (!Number.isFinite(position)) {
-      return;
-    }
-    if (position >= viewport.start - TOLERANCE && position <= viewport.end + TOLERANCE) {
+  for (let index = 0; index < length; index++) {
+    if (isDataIndexInViewport(placement, index, viewport)) {
       if (startIndex === -1) {
         startIndex = index;
       }
       endIndex = index;
     }
-    const distance = Math.abs(position - middle);
+    // Never true for a data point that is not on the axis, because its distance is `NaN`.
+    const distance = Math.abs(middleOfDataIndex(placement, index) - middle);
     if (distance < nearestDistance) {
       nearestIndex = index;
       nearestDistance = distance;
     }
-  });
+  }
   if (startIndex === -1) {
     return { startIndex: nearestIndex, endIndex: nearestIndex };
   }
@@ -103,7 +182,11 @@ export function viewportOfDataIndexes(placement: DataPlacement, range: DataIndex
     return FULL_VIEWPORT;
   }
   if (placement.kind === 'bands') {
-    return { start: first / placement.count, end: (last + 1) / placement.count };
+    const { count, bandOfIndex } = placement;
+    const bands = bandOfIndex?.slice(first, last + 1).filter(Number.isFinite) ?? [first, last];
+    return bands.length === 0
+      ? FULL_VIEWPORT
+      : { start: Math.min(...bands) / count, end: (Math.max(...bands) + 1) / count };
   }
   const selected = placement.positions.slice(first, last + 1).filter(Number.isFinite);
   if (selected.length === 0) {

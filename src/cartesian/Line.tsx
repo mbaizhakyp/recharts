@@ -77,6 +77,7 @@ import { SetCartesianGraphicalItem } from '../state/SetGraphicalItem';
 import { svgPropertiesNoEvents } from '../util/svgPropertiesNoEvents';
 import { svgPropertiesAndEvents } from '../util/svgPropertiesAndEvents';
 import { getMaxDotSize } from '../util/getMaxDotSize';
+import { useIsDotOffScreen } from './useIsDotOffScreen';
 import { Shape } from '../util/ActiveShapeUtils';
 import { ZIndexable, ZIndexLayer } from '../zIndex/ZIndexLayer';
 import { DefaultZIndexes } from '../zIndex/DefaultZIndexes';
@@ -626,6 +627,7 @@ function LineDotsWrapper({
 }) {
   const { dot, dataKey, dotFill, needClip } = props;
   const { unthemedColors } = props;
+  const isOffScreen = useIsDotOffScreen(points, props);
 
   /*
    * Exclude ID from the props passed to the Dots component
@@ -646,6 +648,7 @@ function LineDotsWrapper({
       unthemedColors={unthemedColors}
       needClip={needClip}
       clipPathId={clipPathId}
+      isOffScreen={isOffScreen}
     />
   );
 }
@@ -785,7 +788,14 @@ function CurveWithAnimation({
   const totalLength = animationDisabled ? 0 : getTotalLength(pathRef.current);
   const { lineLengths } = useZoomAnimation();
   const zoomProjection = useZoomProjection(xAxisId, yAxisId);
-  const zoomAware = useZoomAwareAnimation(points, points, zoomProjection, projectLinePoints);
+  const zoomAware = useZoomAwareAnimation(
+    points,
+    points,
+    zoomProjection,
+    projectLinePoints,
+    undefined,
+    animationDisabled,
+  );
   const hasCustomDots = React.isValidElement(props.dot) || typeof props.dot === 'function';
   const dotListKey = useAnimationId(hasCustomDots ? zoomAware.animationInput : null, 'line-dots-');
   const zoomAwareInterpolate = useZoomAwareInterpolator(
@@ -793,6 +803,7 @@ function CurveWithAnimation({
     defaultLineAnimateItems,
     zoomProjection,
     projectLinePoints,
+    animationDisabled,
   );
 
   const { isAnimating, handleAnimationStart, handleAnimationEnd } = useAnimationCallbacks(
@@ -813,6 +824,11 @@ function CurveWithAnimation({
   if (wasStatic.current && !animationDisabled) {
     // The path was already fully drawn when animation resumed.
     getVisibleLength(1, totalLength);
+    if (measuredProjection !== IDENTITY_PROJECTION) {
+      // The previous points are zoomed, and the animation starts from un-zoomed ones.
+      // eslint-disable-next-line no-param-reassign
+      previousPointsRef.current = zoomAware.geometry;
+    }
   }
   useLayoutEffect(() => {
     renderedProjectionRef.current = zoomProjection;
@@ -839,7 +855,8 @@ function CurveWithAnimation({
         animationEasing={animationEasing}
         onAnimationStart={handleAnimationStart}
         onAnimationEnd={handleAnimationEnd}
-        staticFrame={animationInterpolateFn === defaultLineAnimateItems ? 'target' : 'interpolated'}
+        keepMounted
+        isFinalFrameTarget={animationInterpolateFn === defaultLineAnimateItems}
         animationInterpolateFn={zoomAwareInterpolate}
         animationMatchBy={animationMatchBy}
         shouldUpdatePreviousRef={shouldUpdatePreviousRef}
@@ -913,7 +930,13 @@ class LineWithState extends Component<InternalProps> {
     const layerClass = clsx('recharts-line', className);
     const clipPathId = id;
     const dotSize = needClip
-      ? getMaxDotSize({ dot, activeDot: this.props.activeDot, seriesStrokeWidth: this.props.strokeWidth, points })
+      ? getMaxDotSize({
+          dot,
+          activeDot: this.props.activeDot,
+          seriesR: this.props.r,
+          seriesStrokeWidth: this.props.strokeWidth,
+          points,
+        })
       : undefined;
 
     return (
